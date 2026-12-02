@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import tempfile
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import tarfile
 import threading
 import unicodedata
 import urllib.request
+import wave
 import zipfile
 from collections import Counter
 from contextlib import contextmanager
@@ -1779,16 +1781,307 @@ def install_rust_silk(progress=None):
     return str(target)
 
 
+WECHAT_OPUS_RAW_MAGIC = b"#!OPUS_RAW_V1"
+_WECHAT_OPUS_SAMPLE_RATES = {
+    0: 8000,
+    1: 12000,
+    2: 16000,
+    3: 24000,
+    4: 48000,
+}
+_VOICE_FALLBACK_EXTS = (".silk", ".ogg", ".opus", ".amr", ".mp3", ".voice")
+
+
+def _build_ogg_crc_table() -> tuple[int, ...]:
+    table = []
+    for byte in range(256):
+        value = byte << 24
+        for _ in range(8):
+            if value & 0x80000000:
+                value = ((value << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            else:
+                value = (value << 1) & 0xFFFFFFFF
+        table.append(value)
+    return tuple(table)
+
+
+_OGG_CRC_TABLE = _build_ogg_crc_table()
+
+
+def _ogg_crc32(data: bytes) -> int:
+    """Compute Ogg page CRC-32 using unreflected polynomial 0x04C11DB7."""
+    crc = 0
+    table = _OGG_CRC_TABLE
+    for b in data:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ table[((crc >> 24) ^ b) & 0xFF]
+    return crc
+
+
+def _opus_packet_samples_48k(packet: bytes) -> int:
+    """Return 48 kHz sample count for one RFC 6716 Opus packet."""
+    if not packet:
+        raise ValueError("空 Opus 数据包")
+    toc = packet[0]
+    config = toc >> 3
+    if config >= 16:
+        frame_size = (120, 240, 480, 960)[config & 3]
+    elif config >= 12:
+        frame_size = (480, 960)[config & 1]
+    else:
+        frame_size = (480, 960, 1920, 2880)[config & 3]
+
+    code = toc & 3
+    if code == 0:
+        nb_frames = 1
+    elif code in (1, 2):
+        nb_frames = 2
+    else:
+        if len(packet) < 2:
+            raise ValueError("Opus code-3 数据包缺少帧计数字节")
+        nb_frames = packet[1] & 0x3F
+        if nb_frames < 1 or nb_frames > 48:
+            raise ValueError(f"Opus 帧计数无效：{nb_frames}")
+
+    total = frame_size * nb_frames
+    if total > 5760:
+        raise ValueError(f"Opus 单包采样数超限：{total}")
+    return total
+
+
+def _ogg_build_page(
+    packets: list[bytes],
+    header_type: int,
+    granule_pos: int,
+    serial: int,
+    page_seq: int,
+) -> bytes:
+    lacing = []
+    for pkt in packets:
+        lacing.extend([255] * (len(pkt) // 255))
+        lacing.append(len(pkt) % 255)
+    if len(lacing) > 255:
+        raise ValueError("Ogg 页分段数超出 255 上限")
+
+    header = (
+        struct.pack(
+            "<4sBBQIIIB",
+            b"OggS",
+            0,
+            header_type,
+            granule_pos,
+            serial,
+            page_seq,
+            0,
+            len(lacing),
+        )
+        + bytes(lacing)
+    )
+    body = b"".join(packets)
+    crc = _ogg_crc32(header + body)
+    return header[:22] + struct.pack("<I", crc) + header[26:] + body
+
+
+def _wechat_opus_raw_to_ogg(data: bytes) -> bytes:
+    """Wrap WeChat #!OPUS_RAW_V1 length-prefixed packets into a standard Ogg Opus stream."""
+    if not data.startswith(WECHAT_OPUS_RAW_MAGIC) or len(data) <= 16:
+        raise ValueError("不是有效的微信 #!OPUS_RAW_V1 语音数据")
+
+    meta = data[13:16]
+    input_rate = _WECHAT_OPUS_SAMPLE_RATES.get(meta[0], 16000)
+    channels = meta[1] if meta[1] in (1, 2) else 1
+
+    parsed_packets: list[tuple[bytes, int]] = []
+    offset = 16
+    total_len = len(data)
+    while offset < total_len:
+        if offset + 2 > total_len:
+            raise ValueError("Opus 包长度字段截断")
+        pkt_len = struct.unpack_from("<H", data, offset)[0]
+        offset += 2
+        if pkt_len == 0 or pkt_len > 6144 or offset + pkt_len > total_len:
+            raise ValueError(f"Opus 包长度无效：{pkt_len}")
+        pkt = data[offset: offset + pkt_len]
+        offset += pkt_len
+        samples_48k = _opus_packet_samples_48k(pkt)
+        if pkt[0] & 0x04:
+            channels = 2
+        parsed_packets.append((pkt, samples_48k))
+
+    if not parsed_packets:
+        raise ValueError("没有可解析的 Opus 音频帧")
+
+    serial = struct.unpack("<I", hashlib.sha256(data).digest()[:4])[0] or 1
+    pages: list[bytes] = []
+
+    opus_head = struct.pack(
+        "<8sBBHIhB",
+        b"OpusHead",
+        1,
+        channels,
+        0,
+        input_rate,
+        0,
+        0,
+    )
+    pages.append(_ogg_build_page([opus_head], 0x02, 0, serial, 0))
+
+    vendor = b"WeChat-Chat-Export-for-LLM"
+    opus_tags = (
+        struct.pack("<8sI", b"OpusTags", len(vendor))
+        + vendor
+        + struct.pack("<I", 0)
+    )
+    pages.append(_ogg_build_page([opus_tags], 0x00, 0, serial, 1))
+
+    page_seq = 2
+    granule = 0
+    page_packets: list[bytes] = []
+    page_segments = 0
+
+    for pkt, samples_48k in parsed_packets:
+        pkt_segments = (len(pkt) // 255) + 1
+        if page_packets and (len(page_packets) >= 50 or page_segments + pkt_segments > 255):
+            pages.append(_ogg_build_page(page_packets, 0x00, granule, serial, page_seq))
+            page_seq += 1
+            page_packets = []
+            page_segments = 0
+        page_packets.append(pkt)
+        page_segments += pkt_segments
+        granule += samples_48k
+
+    pages.append(_ogg_build_page(page_packets, 0x04, granule, serial, page_seq))
+    return b"".join(pages)
+
+
+def _sniff_voice_format(data: bytes) -> str:
+    if data.startswith((b"#!SILK_V3", b"\x02#!SILK_V3")):
+        return "silk"
+    if data.startswith(WECHAT_OPUS_RAW_MAGIC):
+        return "opus_raw_v1"
+    if data.startswith(b"OggS"):
+        return "ogg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "wav"
+    if data.startswith((b"#!AMR\n", b"#!AMR-WB\n")):
+        return "amr"
+    if data.startswith(b"ID3") or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+        return "mp3"
+    return "unknown"
+
+
+def _find_ffmpeg() -> str | None:
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return str(exe)
+    except Exception:
+        pass
+    return shutil.which("ffmpeg")
+
+
+def _cleanup_empty_wav(wav_path: Path):
+    try:
+        if wav_path.exists() and wav_path.stat().st_size <= 44:
+            wav_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _decode_audio_bytes_to_wav(audio_bytes: bytes, ext_hint: str, wav_path: Path):
+    """Decode Ogg/WAV/MP3/AMR audio bytes to a mono 16-bit PCM WAV file."""
+    tmp_wav = wav_path.with_name(f"{wav_path.stem}.tmp.wav")
+    errors: list[str] = []
+    have_engine = False
+
+    try:
+        if ext_hint.lower() in {".ogg", ".wav", ".mp3", ".flac"}:
+            try:
+                import soundfile as sf
+                have_engine = True
+            except Exception:
+                sf = None
+
+            if sf is not None:
+                try:
+                    audio, sample_rate = sf.read(
+                        io.BytesIO(audio_bytes),
+                        dtype="float32",
+                        always_2d=True,
+                    )
+                    if len(audio) == 0 or int(sample_rate) <= 0:
+                        raise ValueError("音频没有有效采样")
+                    mono = audio[:, 0] if audio.shape[1] == 1 else audio.mean(axis=1)
+                    pcm_i16 = (mono.clip(-1.0, 1.0) * 32767.0).astype("<i2", copy=False)
+                    with wave.open(str(tmp_wav), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(int(sample_rate))
+                        wf.writeframes(pcm_i16.tobytes())
+                    if tmp_wav.exists() and tmp_wav.stat().st_size > 44:
+                        os.replace(tmp_wav, wav_path)
+                        return True, None
+                    errors.append("soundfile 生成了空 WAV")
+                except Exception as exc:
+                    errors.append(f"soundfile 解码失败：{type(exc).__name__}: {exc}")
+                finally:
+                    tmp_wav.unlink(missing_ok=True)
+
+        ffmpeg_exe = _find_ffmpeg()
+        if ffmpeg_exe:
+            have_engine = True
+            suffix = ext_hint if ext_hint.startswith(".") else f".{ext_hint}"
+            with tempfile.TemporaryDirectory(prefix="wechat-voice-decode-") as td:
+                src = Path(td) / f"in{suffix}"
+                src.write_bytes(audio_bytes)
+                try:
+                    result = subprocess.run(
+                        [
+                            ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y",
+                            "-i", str(src),
+                            "-vn", "-ac", "1", "-ar", "24000",
+                            "-c:a", "pcm_s16le", "-f", "wav",
+                            str(tmp_wav),
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=60,
+                        **_subprocess_no_window(),
+                    )
+                    if result.returncode == 0 and tmp_wav.exists() and tmp_wav.stat().st_size > 44:
+                        os.replace(tmp_wav, wav_path)
+                        return True, None
+                    err = result.stderr.decode("utf-8", "ignore").strip()
+                    errors.append(f"ffmpeg 解码失败：{err[:200] or f'returncode={result.returncode}'}")
+                except Exception as exc:
+                    errors.append(f"ffmpeg 启动失败：{type(exc).__name__}: {exc}")
+                finally:
+                    tmp_wav.unlink(missing_ok=True)
+
+        _cleanup_empty_wav(wav_path)
+        if not have_engine:
+            return False, "缺少 soundfile 或 ffmpeg 解码运行库"
+        return False, "；".join(errors)[:300] or "音频解码失败"
+    finally:
+        try:
+            tmp_wav.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _decode_silk_to_wav(silk_path: Path, wav_path: Path):
     exe = _find_rust_silk()
     if exe is None:
+        _cleanup_empty_wav(wav_path)
         return False, "未找到 rust-silk 解码器；已保留原始 SILK"
+    tmp_wav = wav_path.with_name(f"{wav_path.stem}.tmp.wav")
     try:
         result = subprocess.run(
             [
                 str(exe), "decode",
                 "-i", str(silk_path),
-                "-o", str(wav_path),
+                "-o", str(tmp_wav),
                 "--tolerant", "skip",
             ],
             stdout=subprocess.PIPE,
@@ -1797,11 +2090,31 @@ def _decode_silk_to_wav(silk_path: Path, wav_path: Path):
             **_subprocess_no_window(),
         )
     except Exception as exc:
+        _cleanup_empty_wav(wav_path)
         return False, f"rust-silk 启动失败：{type(exc).__name__}: {exc}"
-    if result.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 44:
-        return True, None
-    err = result.stderr.decode("utf-8", "ignore").strip()
-    return False, f"SILK→WAV 失败：{err[:300] or '未知错误'}"
+    finally:
+        pass
+
+    try:
+        if result.returncode == 0 and tmp_wav.exists() and tmp_wav.stat().st_size > 44:
+            os.replace(tmp_wav, wav_path)
+            return True, None
+        _cleanup_empty_wav(wav_path)
+        err = result.stderr.decode("utf-8", "ignore").strip()
+        return False, f"SILK→WAV 失败：{err[:300] or '未知错误'}"
+    finally:
+        try:
+            tmp_wav.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _cleanup_stale_voice_fallbacks(voice_dir: Path, prefix: str):
+    for ext in _VOICE_FALLBACK_EXTS:
+        try:
+            (voice_dir / f"{prefix}{ext}").unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _write_voice_from_row(db, row, username, voice_dir: Path):
@@ -1813,28 +2126,106 @@ def _write_voice_from_row(db, row, username, voice_dir: Path):
     voice_dir.mkdir(parents=True, exist_ok=True)
     seq = row.get("sort_seq") or row.get("local_id") or "voice"
     lid = row.get("local_id") or "0"
-    silk_path = voice_dir / f"{seq}_{lid}.silk"
-    try:
-        silk_path.write_bytes(data)
-    except OSError as exc:
-        return None, f"写入 SILK 失败：{exc}", transcript
+    prefix = f"{seq}_{lid}"
+    wav_path = voice_dir / f"{prefix}.wav"
+    fmt = _sniff_voice_format(data)
 
-    wav_path = voice_dir / f"{seq}_{lid}.wav"
-    decoded, decode_reason = _decode_silk_to_wav(silk_path, wav_path)
+    decoded = False
+    decode_reason = None
+    fallback_path: Path | None = None
+    fallback_format = fmt
 
-    # 对普通用户只保留可直接播放的 WAV。
-    # SILK 仅在 WAV 解码失败时作为兜底保留。
-    if decoded:
+    if fmt == "silk":
+        silk_path = voice_dir / f"{prefix}.silk"
         try:
-            silk_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            silk_path.write_bytes(data)
+        except OSError as exc:
+            return None, f"写入 SILK 失败：{exc}", transcript
+        decoded, decode_reason = _decode_silk_to_wav(silk_path, wav_path)
+        if not decoded:
+            fallback_path = silk_path
+            fallback_format = "silk"
+
+    elif fmt == "opus_raw_v1":
+        try:
+            ogg_bytes = _wechat_opus_raw_to_ogg(data)
+        except Exception as exc:
+            opus_path = voice_dir / f"{prefix}.opus"
+            try:
+                opus_path.write_bytes(data)
+            except OSError as write_exc:
+                return None, f"写入 Opus 失败：{write_exc}", transcript
+            _cleanup_empty_wav(wav_path)
+            fallback_path = opus_path
+            fallback_format = "opus"
+            decode_reason = f"Opus→WAV 失败：{exc}"
+        else:
+            decoded, decode_err = _decode_audio_bytes_to_wav(ogg_bytes, ".ogg", wav_path)
+            if not decoded:
+                ogg_path = voice_dir / f"{prefix}.ogg"
+                try:
+                    ogg_path.write_bytes(ogg_bytes)
+                except OSError as write_exc:
+                    return None, f"写入 OGG 失败：{write_exc}", transcript
+                fallback_path = ogg_path
+                fallback_format = "ogg"
+                decode_reason = f"Opus→WAV 失败：{decode_err or '未知错误'}"
+
+    elif fmt == "wav":
+        if len(data) > 44:
+            tmp_wav = wav_path.with_name(f"{wav_path.stem}.tmp.wav")
+            try:
+                tmp_wav.write_bytes(data)
+                os.replace(tmp_wav, wav_path)
+                decoded = True
+            except OSError as exc:
+                try:
+                    tmp_wav.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return None, f"写入 WAV 失败：{exc}", transcript
+        else:
+            decoded, decode_err = _decode_audio_bytes_to_wav(data, ".wav", wav_path)
+            if not decoded:
+                fallback_path = voice_dir / f"{prefix}.voice"
+                try:
+                    fallback_path.write_bytes(data)
+                except OSError as exc:
+                    return None, f"写入语音失败：{exc}", transcript
+                fallback_format = "voice"
+                decode_reason = f"WAV 无效：{decode_err or '数据过短'}"
+
+    elif fmt in {"ogg", "amr", "mp3"}:
+        decoded, decode_err = _decode_audio_bytes_to_wav(data, f".{fmt}", wav_path)
+        if not decoded:
+            fallback_path = voice_dir / f"{prefix}.{fmt}"
+            try:
+                fallback_path.write_bytes(data)
+            except OSError as exc:
+                return None, f"写入 {fmt.upper()} 失败：{exc}", transcript
+            fallback_format = fmt
+            decode_reason = f"{fmt.upper()}→WAV 失败：{decode_err or '未知错误'}"
+
+    else:
+        decoded, _ = _decode_audio_bytes_to_wav(data, ".bin", wav_path)
+        if not decoded:
+            fallback_path = voice_dir / f"{prefix}.voice"
+            try:
+                fallback_path.write_bytes(data)
+            except OSError as exc:
+                return None, f"写入语音失败：{exc}", transcript
+            fallback_format = "voice"
+            header_hex = data[:8].hex()
+            decode_reason = f"未知语音编码格式（header=0x{header_hex}）"
+
+    if decoded:
+        _cleanup_stale_voice_fallbacks(voice_dir, prefix)
 
     media = {
         "kind": "voice",
-        "path": str(wav_path if decoded else silk_path),
-        "silk_path": None if decoded else str(silk_path),
-        "format": "wav" if decoded else "silk",
+        "path": str(wav_path if decoded else fallback_path),
+        "silk_path": str(fallback_path) if (not decoded and fallback_format == "silk") else None,
+        "format": "wav" if decoded else fallback_format,
         "decoded": decoded,
         "transcript": transcript,
         "voice_sha256": hashlib.sha256(data).hexdigest(),
@@ -2513,7 +2904,8 @@ def _write_markdown(parsed: list[dict], path: Path, is_group: bool, target_name:
                     label = (media.get("name") or Path(media["path"]).name).replace("[", "\\[").replace("]", "\\]")
                     f.write(f"[文件：{label}]({href})\n\n")
                 elif kind == "voice":
-                    label = "播放语音（WAV）" if media.get("decoded") else "打开语音文件（SILK）"
+                    fmt = str(media.get("format") or Path(media["path"]).suffix.lstrip(".") or "语音").upper()
+                    label = "播放语音（WAV）" if media.get("decoded") else f"打开语音文件（{fmt}）"
                     f.write(f"[{label}]({href})\n\n")
                 elif kind == "video":
                     f.write(f"[播放视频]({href})\n\n")
@@ -2718,7 +3110,7 @@ def _export_chat_impl(
             log(f"已索引本机视频缓存：{video_index.get('count', 0)} 个 MP4。")
 
         if export_voices and _find_rust_silk() is None:
-            log("未找到 rust-silk：语音仍会导出为 SILK，但暂不能自动生成 WAV。")
+            log("未找到 rust-silk：SILK 语音将保留原始格式；新版 Opus 语音仍可正常转换为 WAV。")
 
         asr_recognizer = None
         asr_cache_path = None

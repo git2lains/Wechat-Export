@@ -226,7 +226,7 @@ v1.3.4 同时补充了微视频 / 视频号处理：
 
 视频号 `finder_feed` 中可能包含临时 CDN URL 等资源信息。导出的 JSON 本身就是聊天数据的一部分，不建议未经脱敏直接公开分享。以后如果增加视频号在线获取能力，应作为默认关闭、明确提示联网与敏感数据处理的独立高级功能，而不是改变当前本地只读导出的默认行为。
 
-语音导出时会尝试把微信 SILK 转成 WAV。正式 Windows EXE 已经包含所需的 `rust-silk` 解码器；转换成功后不会额外保留 SILK 中间文件。
+语音导出时会按语音实际编码自动处理，同时支持传统 SILK（`#!SILK_V3`）与微信 4.x 新版 Opus（`#!OPUS_RAW_V1`）语音转换为 WAV。正式 Windows EXE 已经包含所需的 `rust-silk` 解码器及 Opus 解码运行库；转换成功后不会额外保留中间文件，转换失败时才会保留原始 SILK 或封装后的标准 OGG Opus 音频。
 
 ## 本地语音转文字
 
@@ -328,7 +328,7 @@ wechat-chat-export\
    └─ rust-silk.exe
 ```
 
-如果没有安装或手动准备，语音仍可以导出为 SILK，但不能转换为 WAV，也无法继续做本地语音转文字。
+如果没有安装或手动准备，传统 SILK 语音仍可以导出为 SILK，但不能转换为 WAV，也无法继续做本地语音转文字；新版 Opus（`#!OPUS_RAW_V1`）语音只要已安装 `requirements.txt` 中的 `soundfile` 或 `imageio-ffmpeg` 即可直接转成 WAV。
 
 正式 Windows EXE 会在 GitHub Actions 构建时自动下载并打包 `rust-silk`，普通用户不需要额外安装。
 

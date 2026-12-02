@@ -331,8 +331,8 @@ class App(tk.Tk):
                 install_now = messagebox.askyesno(
                     APP_TITLE,
                     "当前没有找到 rust-silk 语音解码器。\n\n"
-                    "微信语音需要它才能从 SILK 转成 WAV；"
-                    "本地语音转文字也需要先得到 WAV。\n\n"
+                    "微信历史 SILK 语音需要它才能转成 WAV 并进行本地语音转文字；"
+                    "新版微信 Opus 语音无需 rust-silk 即可直接转换。\n\n"
                     "程序会从 rust-silk 官方 GitHub Release 下载固定的 v0.1.3，"
                     "并在安装前校验 SHA-256。\n\n"
                     "现在下载并安装吗？",
@@ -347,12 +347,10 @@ class App(tk.Tk):
                     ).start()
                     return False
                 if transcribe_voices:
-                    messagebox.showwarning(
-                        APP_TITLE,
-                        "未安装 rust-silk，无法把 SILK 转成 WAV，"
-                        "因此不能继续本地语音转文字。",
+                    self.log(
+                        "注意：未安装 rust-silk，SILK 语音将无法转成 WAV 或本地转文字；"
+                        "Opus 语音及微信自带转写仍会继续处理。"
                     )
-                    return False
 
         if transcribe_voices:
             ok, reason = local_asr_status()

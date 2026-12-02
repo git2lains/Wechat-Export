@@ -204,7 +204,7 @@ class ChatPreview(tk.Toplevel):
                     lambda p=full: self._open_path(p),
                 )
             elif kind == "voice":
-                label = "播放语音" if full.suffix.lower() == ".wav" else "打开语音文件"
+                label = "播放语音" if full.suffix.lower() in {".wav", ".ogg", ".mp3"} else "打开语音文件"
                 self._insert_button(
                     label,
                     lambda p=full: self._open_path(p),

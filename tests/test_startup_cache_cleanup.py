@@ -1,12 +1,49 @@
 # -*- coding: utf-8 -*-
+import importlib.util
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import ModuleType
+from unittest.mock import Mock, patch
 
-import exporter_core
+
+def _load_exporter_core():
+    try:
+        import exporter_core as real_core
+        return real_core
+    except ModuleNotFoundError:
+        wechatauto = ModuleType("wechatauto")
+        wechatauto.WeChatDB = Mock(
+            side_effect=AssertionError("Real WeChatDB is forbidden")
+        )
+        wechatauto.MediaDownloader = Mock(
+            side_effect=AssertionError("Real MediaDownloader is forbidden")
+        )
+        zstandard = ModuleType("zstandard")
+        zstandard.ZstdDecompressor = Mock()
+        pillow = ModuleType("PIL")
+        pillow.Image = Mock()
+        pillow.ImageStat = Mock()
+
+        root = Path(__file__).resolve().parents[1]
+        with patch.dict(sys.modules, {
+            "wechatauto": wechatauto,
+            "zstandard": zstandard,
+            "PIL": pillow,
+        }):
+            spec = importlib.util.spec_from_file_location(
+                "_startup_cleanup_exporter_core",
+                root / "exporter_core.py",
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+
+exporter_core = _load_exporter_core()
 
 
 class StartupSensitiveCacheCleanupTests(unittest.TestCase):

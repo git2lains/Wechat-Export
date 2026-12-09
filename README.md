@@ -409,3 +409,7 @@ Apache License 2.0。
 正常导出完成或常规报错时，程序仍会立即删除本次使用的敏感临时工作目录。除此之外，GUI 启动和下一次导出开始前还会自动检查本项目专属的 `%TEMP%\wechat-chat-export-sensitive\run-*` 残留：带进程标记且对应进程已经不存在的目录会自动清理；仍有活动进程的目录会跳过。此前测试版产生的无标记目录采用更保守的策略，仅在超过 24 小时后自动清理。
 
 自动清理**不会**删除旧版共享的 `%TEMP%\wechatauto_db`，该目录仍只通过“清除敏感缓存”按钮或 `--clear-sensitive-cache` 由用户明确清理，避免误伤其他直接使用 `wechatauto` 的程序。
+
+## 作者主页
+
+- 个人网站：[https://git2lains.github.io/personal-site](https://git2lains.github.io/personal-site)

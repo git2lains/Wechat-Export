@@ -7,6 +7,7 @@ import queue
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -181,13 +182,54 @@ class App(tk.Tk):
 
         ttk.Separator(pad).grid(row=8, column=0, sticky="ew", pady=10)
 
+        log_frame = ttk.Frame(pad)
+        log_frame.grid(row=9, column=0, sticky="nsew")
+        log_frame.grid_columnconfigure(0, weight=1)
+        log_frame.grid_rowconfigure(1, weight=1)
+
+        log_header = ttk.Frame(log_frame)
+        log_header.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        log_header.grid_columnconfigure(0, weight=1)
+
+        ttk.Label(
+            log_header,
+            text="运行日志",
+            foreground="#6b7280",
+            font=("Microsoft YaHei UI", 9),
+        ).grid(row=0, column=0, sticky="w")
+
+        site_link = tk.Label(
+            log_header,
+            text="by lains",
+            fg="#2563eb",
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 9),
+        )
+        site_link.grid(row=0, column=1, sticky="e")
+        site_link.bind(
+            "<Button-1>",
+            lambda _e: webbrowser.open_new_tab("https://git2lains.github.io/personal-site"),
+        )
+        site_link.bind(
+            "<Enter>",
+            lambda _e: site_link.configure(
+                fg="#1d4ed8", font=("Microsoft YaHei UI", 9, "underline")
+            ),
+        )
+        site_link.bind(
+            "<Leave>",
+            lambda _e: site_link.configure(
+                fg="#2563eb", font=("Microsoft YaHei UI", 9)
+            ),
+        )
+
         self.status = tk.Text(
-            pad,
+            log_frame,
             height=10,
             wrap="word",
             state="disabled",
         )
-        self.status.grid(row=9, column=0, sticky="nsew")
+        self.status.grid(row=1, column=0, sticky="nsew")
 
         bottom = ttk.Frame(pad)
         bottom.grid(row=10, column=0, sticky="ew", pady=(10, 0))
